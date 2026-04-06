@@ -1,0 +1,41 @@
+model:
+  path: /home/jiejieojoyuyu/chuangzhi_project/model
+  dtype: bfloat16
+
+distributed:
+  tp_size: 1
+  ep_size: 1
+  backend: nccl
+
+kv_cache:
+  block_size: 16
+  num_blocks: 1024
+  gpu_memory_utilization: 0.75
+  reserve_workspace_gb: 1.5
+  compression:
+    enable: true
+    max_seq_len: 1024
+    budget: 512
+    sink_size: 8
+    recent_size: 64
+    decode_check_interval: 16
+
+scheduler:
+  max_batch_size: 2
+  max_batch_prefill_tokens: 1024
+  prefill_chunk_size: 128
+  max_new_tokens_default: 128
+  queue_max_size: 16
+  mixed_prefill_decode: true
+  continuous_batching: true
+  scheduler_sleep_ms: 2
+  request_timeout_sec: 120.0
+
+server:
+  host: 127.0.0.1
+  port: 8010
+  log_level: info
+
+logging:
+  level: INFO
+  json_logs: false

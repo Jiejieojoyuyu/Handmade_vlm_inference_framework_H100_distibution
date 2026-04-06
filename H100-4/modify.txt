@@ -1,0 +1,370 @@
+时间：2026-03-23
+改了什么：
+1. 给 H100-4 增加了 `TP × EP` 混合并行基础设施，配置层新增 `distributed.ep_size`，分布式上下文新增 `tp_group / ep_group / tp_rank / ep_rank / tp_all_reduce / ep_all_reduce / ep_all_to_all_single`。
+2. 把 dense/full-attention/linear-attention 的并行收敛从“全 world group”改成“只在 TP 组内通信”；embedding / lm_head / row-parallel linear 现在都只在 TP 组里做聚合。
+3. 把 MoE 权重加载从“每张卡都加载所有 expert 的 TP shard”改成“expert 沿 EP 维度分片，本 rank 只加载本地 expert 子集；每个本地 expert 在 TP 维度继续切中间维”。
+4. 把 MoE 前向从原来的 `one_hot + 遍历所有 expert + global all_reduce` 改成“只执行本地 expert，再在 EP 组内 all-reduce 合并 routed expert 输出”。
+5. 加了运行时分段计时：`prefill_ms / decode_ms / decode_ms_per_token / expert_dispatch_ms / ep_comm_ms / scheduler_cmd_ms / peak_cuda_mem_gb`，并把这些指标挂到最终请求返回值和 benchmark 输出里。
+6. scheduler 做了两类低延迟改动：
+   - 单请求时自动关闭 chunked prefill，直接整段 prefill；
+   - worker/rank0 改成复用 command/header/meta/device buffer，减少每步 decode 的张量新建和 broadcast 次数。
+7. paged KV decode metadata 改成缓存 device buffer，避免每个 token 都重新构造 `block_table / seq_lens / phys_blocks / slot_offsets`。
+8. 增加了远端延迟档配置 `configs/qwen3_122b_4xh100_latency.yaml`，默认 `TP=2, EP=2`、关闭 KV compression、关闭 mixed prefill/decode、关闭 chunked prefill、降低 KV 预分配比例。
+9. 增加了新的固定用例 benchmark 脚本 `scripts/latency_benchmark.py`，默认覆盖 `512->128`、`2048->128`、`2048->512`，输出 JSON/CSV。
+10. README 同步更新，补上延迟档启动方式和 benchmark 用法。
+
+为什么改：
+1. 原实现的主要问题不是单个 kernel，而是整体拓扑不对。MoE 虽然名字上支持了 routed experts，但实际上是“每张卡都持有所有 experts 的一部分”，然后用 `all_reduce_sum_` 合并结果。这等价于 TP-only MoE，不是 expert parallel，122B 模型在 4 卡上会天然慢。
+2. 原 scheduler 在分布式模式下，每次 prefill/decode 都要构造多份临时 tensor 并多次 broadcast，rank0 控制面开销偏大，单请求低时延场景下这部分会比较显眼。
+3. decode metadata 每步重建本质上是无谓 CPU/Python 和 device 分配开销，属于容易拿掉的固定成本。
+4. 既然当前目标是“单请求低时延优先”，则不应该默认保持 chunked prefill、KV 压缩和 aggressive KV 预分配这些更偏吞吐/内存的设置。
+
+关键实现点：
+1. 分布式拓扑：
+   - 采用 rank 映射 `rank = ep_rank * tp_size + tp_rank`。
+   - 4 卡默认 `TP groups = [0,1], [2,3]`；`EP groups = [0,2], [1,3]`。
+   - dense 层只在 TP 组内通信；EP 组之间只在 MoE routed expert 输出上做 all-reduce。
+2. MoE expert ownership：
+   - `RuntimeSpec` 新增 `expert_start / expert_end / local_num_experts`。
+   - `gate_up_proj` 和 `down_proj` 的切片方式改成“先按 EP 切 expert 维，再按 TP 切中间维”。
+   - router 和 shared expert 保持 TP 切分、EP 复制，因为它们不值得为了省一点显存再单独引入更复杂的跨组通信。
+3. 为什么 MoE 没做显式 token all-to-all：
+   - 当前 scheduler 设计下，每个 EP 组本来就持有同一批 token 的完整 hidden states；dense 路径也是按 EP 复制的。
+   - 在这个前提下，最直接、风险最小的实现是“每个 EP 组只计算自己拥有的 expert，再在 EP 组上做输出合并”，不需要再额外把 token 隐状态在 EP 组之间来回打包/分发。
+   - 这已经把“所有 rank 都执行所有 expert”的慢路径去掉了，能拿到最主要的收益：expert 权重只驻留本地子集，routed expert 计算量按 EP 缩小。
+   - 如果后续远端 profile 证明 expert all-reduce 仍是瓶颈，再继续演进到真正的 dispatch-return all-to-all 版本。
+4. profiling 的落点：
+   - runtime 内部记录 prefill/decode 总耗时；
+   - ParallelExperts 内部记录 local expert dispatch 和 EP 通信耗时；
+   - DistributedExecutor 记录 command broadcast 的耗时；
+   - scheduler 在每个 prefill/decode step 前后取 profiler snapshot，把增量均摊到参与请求。
+5. 低延迟 scheduler 策略：
+   - `_next_prefill_chunk_len` 在 `len(active)<=1` 时直接返回剩余长度，避免单请求被 chunk 切碎。
+   - 分布式控制面改成固定 `header/meta/input` 缓冲区，worker loop 不再每步重新 `torch.empty(...)`。
+6. decode metadata 复用：
+   - `PagedKVCache` 内部新增 `_decode_block_table / _decode_seq_lens / _decode_phys_blocks / _decode_slot_offsets`。
+   - `build_decode_metadata()` 直接返回这些缓冲区的切片视图。
+
+涉及的主要文件：
+1. `h1004/config.py`
+2. `h1004/distributed.py`
+3. `h1004/tp_layers.py`
+4. `h1004/runtime.py`
+5. `h1004/paged_kv.py`
+6. `h1004/scheduler.py`
+7. `scripts/latency_benchmark.py`
+8. `configs/qwen3_122b_4xh100_latency.yaml`
+9. `README.md`
+
+本地验证：
+1. 单元测试：
+   - 命令：
+     `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+   - 结果：17 项测试全部通过。
+   - 新增覆盖点：
+     - latency 配置正确加载；
+     - `ep_size` 生效；
+     - `RuntimeSpec` 能按 `ep_rank` 正确切 expert ownership；
+     - `ParallelExperts` 只执行本地 expert 范围。
+2. 单卡 smoke：
+   - 命令：
+     `conda run -n vllmpy12 torchrun --nproc_per_node=1 /home/jiejieojoyuyu/chuangzhi_project/H100-4/scripts/offline_generate.py --config /home/jiejieojoyuyu/chuangzhi_project/H100-4/configs/qwen2_1.5b_local.yaml --prompt "请用一句话解释分页注意力。"`
+   - 结果：
+     - 输出正常中文；
+     - `prefill_ms=454.37`
+     - `decode_ms=2372.87`
+     - `decode_ms_per_token=71.91`
+     - `peak_cuda_mem_gb=3.57`
+3. 新 benchmark 脚本本地小样例：
+   - 命令：
+     `conda run -n vllmpy12 torchrun --nproc_per_node=1 /home/jiejieojoyuyu/chuangzhi_project/H100-4/scripts/latency_benchmark.py --config /home/jiejieojoyuyu/chuangzhi_project/H100-4/configs/qwen2_1.5b_local.yaml --cases 64:8 --warmup-runs 0 --repeat-runs 1 --output-json <tmp>/latency.json`
+   - 结果摘要：
+     - `avg_ttft_ms=390.68`
+     - `avg_service_latency_ms=1282.10`
+     - `avg_decode_tps=7.85`
+     - `avg_prefill_ms=378.93`
+     - `avg_decode_ms=884.39`
+     - `avg_decode_ms_per_token=126.34`
+     - `avg_peak_cuda_mem_gb=3.57`
+
+还剩什么风险：
+1. 本地无法验证真实 `4x80G + NCCL + Qwen3.5-122B` 的最终时延收益，尤其是 `TP=2 × EP=2` 下的真实通信/重叠效果，必须上远端实测。
+2. 当前 MoE EP 实现是“expert 权重本地化 + EP 输出合并”，不是显式 token dispatch-return all-to-all。它已经解决了最主要的结构性低效，但不是理论上的最终形态。
+3. scheduler 目前仍然是 rank0 中心式调度；虽然 command buffer 和 metadata reuse 已经把固定开销压下来了，但如果后续远端 profile 发现 rank0 仍然偏重，可以继续向 fused command path 或更少 broadcast 次数推进。
+4. prefill 这次主要优化了单请求路径和外围控制面，没有对 full attention 的多请求变长 prefill 做激进融合；如果后面用户开始跑 4~8 并发，小并发吞吐还有继续优化空间。
+
+建议的远端验收顺序：
+1. 先用原 `qwen3_122b_4xh100.yaml` 跑通功能，作为功能回归。
+2. 再切到 `qwen3_122b_4xh100_latency.yaml`，确认服务启动、非流式、流式都正常。
+3. 运行：
+   `torchrun --nproc_per_node=4 /home/jiejieojoyuyu/chuangzhi_project/H100-4/scripts/latency_benchmark.py --config /home/jiejieojoyuyu/chuangzhi_project/H100-4/configs/qwen3_122b_4xh100_latency.yaml --output-json /home/jiejieojoyuyu/chuangzhi_project/H100-4/results/latency.json`
+4. 重点观察：
+   - `ttft_ms`
+   - `service_latency_ms`
+   - `decode_tps`
+   - `expert_dispatch_ms`
+   - `ep_comm_ms`
+   - `scheduler_cmd_ms`
+5. 如果 `ep_comm_ms` 明显压过 `expert_dispatch_ms`，说明下一步该做 MoE token dispatch-return all-to-all；如果 `scheduler_cmd_ms` 仍明显，则继续砍控制面；如果 `prefill_ms` 仍异常高，则继续做 batched full-attention prefill 融合。
+
+时间：2026-03-23（补丁）
+改了什么：
+1. 修复了分布式 scheduler command buffer 的 `broadcast tensor must be contiguous` 问题。
+2. `prefill_meta / decode_meta / prefill_input_ids / prefill_position_ids` 从“直接广播二维切片”改成“打包到一维连续缓冲区，再按 `batch_size / max_len` 视图解释”。
+
+为什么改：
+1. 我之前为了复用 device buffer，把 worker/rank0 的广播 payload 写成了 `tensor[:, :batch]` 和 `tensor[:batch, :max_len]` 这类二维子块。
+2. 这类切片在 PyTorch 里通常不是 contiguous，`torch.distributed.broadcast` 在 NCCL 路径下会直接报 `ValueError: Tensors must be contiguous`。
+
+关键实现点：
+1. meta buffer 改成一维：
+   - `prefill_meta` 大小为 `3 * max_batch_size`
+   - `decode_meta` 大小为 `2 * max_batch_size`
+   - 广播前只取前缀，再 `view(3, batch_size)` / `view(2, batch_size)` 使用
+2. prefill token/pid buffer 改成一维 packed：
+   - 大小为 `max_batch_size * max_prefill_len`
+   - rank0 侧把 `input_ids.reshape(-1)` 和 `position_ids.reshape(-1)` 拷贝到前缀
+   - worker 侧收到后再 `view(batch_size, max_len)`
+3. 这样既保留了“预分配 buffer、减少分配次数”的目标，也满足了分布式广播对连续内存的要求。
+
+本地验证：
+1. 重新运行：
+   `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+2. 结果：17 项测试全部通过。
+
+说明：
+1. 你第一次 `Ctrl+C` 后出现的 `KeyboardInterrupt` 不是 bug，只是 torchrun/worker 被中断时的正常退出栈。
+2. 真正的问题是第二次请求时 worker 在 `broadcast` 非连续张量上崩了，这个补丁就是针对它的。
+
+时间：2026-03-23（UI）
+改了什么：
+1. 给现有 FastAPI 服务加了本地网页界面入口：
+   - `/`
+   - `/ui`
+2. 新增一套内置前端资源：
+   - `h1004/webui/index.html`
+   - `h1004/webui/chat.css`
+   - `h1004/webui/chat.js`
+3. 页面直接复用现有 `/v1/generate` 接口，不引入额外前端框架或独立 node 服务。
+4. 界面支持：
+   - 流式输出
+   - Think 开关
+   - Chat Template 开关
+   - Max New Tokens 调整
+   - Stop Token IDs 输入
+   - 自定义 System Prompt
+   - 每轮请求显示参数快照
+   - 每轮完成后显示推理指标卡
+   - 停止当前流式请求
+   - 清空界面聊天记录
+5. README 已补上网页入口和使用说明。
+
+为什么改：
+1. 你在远端主要通过 VSCode 使用服务，纯 curl 虽然够用，但交互效率低。
+2. 这个需求明确要求“能交互式对话、能流式、能显示推理参数、界面要精美”，所以最合适的是把 UI 直接挂在当前服务端口上，配合 VSCode 端口转发使用。
+3. 由于当前项目还不做上下文管理，前端需要清楚标注 stateless 模式，避免误解。
+
+关键实现点：
+1. 服务端：
+   - `service.py` 中挂载 `/_ui` 静态资源目录。
+   - `/` 和 `/ui` 都直接返回聊天页面。
+2. 前端交互：
+   - 使用浏览器原生 `fetch + ReadableStream` 解析 `text/event-stream`，不依赖额外库。
+   - 每次提交前根据界面参数构造请求体，直接打到 `/v1/generate`。
+   - `Think` 开关通过默认 system prompt 预设切换：
+     - `Think=Off`：压制 Thinking Process
+     - `Think=On`：允许先思考再回答
+   - 如果用户手动填写 `System Prompt`，则以用户输入为准。
+3. 参数显示：
+   - 用户消息卡顶部显示本轮请求的参数快照。
+   - 助手消息卡顶部在流式进行时显示参数与状态。
+   - 请求结束后，把卡片更新为完整指标展示：
+     - `prompt_tokens`
+     - `completion_tokens`
+     - `ttft_ms`
+     - `service_latency_ms`
+     - `decode_tps`
+     - `prefill_ms`
+     - `decode_ms`
+     - `decode_ms_per_token`
+     - `expert_dispatch_ms`
+     - `ep_comm_ms`
+     - `scheduler_cmd_ms`
+     - `peak_cuda_mem_gb`
+4. 页面设计：
+   - 不是默认白底表单风格，而是暖色实验台风格的双栏控制台。
+   - 左侧参数面板，右侧对话与流式输出区。
+   - 用渐变背景、毛玻璃面板、卡片动画和参数标签强化“推理控制台”的感觉。
+5. 当前刻意保持无状态：
+   - 历史消息只显示在网页里，不会自动拼到下一轮 prompt。
+   - 页面顶部和输入区都明确写了这一点。
+
+本地验证：
+1. 新增测试：
+   - `tests/test_service_ui.py`
+   - 覆盖 `/` 路由和 `/_ui/chat.js` 静态资源可达
+2. 回归命令：
+   `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+3. 结果：
+   - 19 项测试全部通过。
+
+使用方式：
+1. 启动服务后，浏览器打开：
+   - `http://127.0.0.1:8010/`
+   - 或 `http://127.0.0.1:8010/ui`
+2. 如果在远端 VSCode：
+   - 把 `8010` 端口转发到本地
+   - 然后在本地浏览器打开同样地址
+
+当前边界：
+1. 这只是一个前端交互壳，不改变后端 stateless 事实。
+2. Think 开关本质上是 system prompt 预设切换，不是模型底层推理模式的真正开关。
+
+时间：2026-03-23（UI 代理路径修复）
+改了什么：
+1. 把前端静态资源引用从绝对路径改成相对路径：
+   - `/_ui/chat.css` -> `_ui/chat.css`
+   - `/_ui/chat.js` -> `_ui/chat.js`
+2. 把前端默认 API 地址从写死的 `http://127.0.0.1:8010/v1/generate` 改成基于当前页面 URL 自动推导：
+   - `new URL("v1/generate", window.location.href)`
+
+为什么改：
+1. 你通过 VSCode Remote 的端口转发/代理地址访问网页时，页面 HTML 本身能打开，但绝对路径静态资源可能会跳到代理根，导致 CSS/JS 加载失败。
+2. 这样页面就会退化成“只有纯文本和文本框，看起来像没有 JS/CSS”。
+3. 同时如果用的是 VSCode 生成的代理 URL，前端默认 API 地址也不能再硬编码为 `127.0.0.1:8010`。
+
+本地验证：
+1. 重新运行：
+   `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+2. 结果：19 项测试全部通过。
+
+时间：2026-03-23（输出控制与模板尾巴截断）
+改了什么：
+1. 给 HTTP 接口新增了 `stop_strings` 字段，和原来的 `stop_token_ids` 并行生效。
+2. scheduler 增加了文本级 stop-string 处理链路，不再只靠 token id 停止。
+3. 流式输出改成“带尾部缓冲”的安全发射逻辑，支持跨 token 边界识别 `用户：/assistant:/<think>` 之类的停止字符串。
+4. 最终结果构造不再只用 `tokenizer.decode(req.generated_ids)`，而是改成使用服务端累计的可见文本，并在 finalize 时做一次模板残片清洗。
+5. runtime 的 `eos_token_ids` 解析从“只看 tokenizer.eos_token_id”改成“同时并入 `tokenizer.eos_token_id + hf_config.eos_token_id`”。
+6. UI 新增 `Stop Strings` 输入框，并内置一组默认边界：
+   - 始终拦截：`用户： / 用户: / assistant: / Assistant: / user: / User:`
+   - `Think=Off` 时额外拦截：`<think> / </think>`
+7. `api_generate.py` 也同步支持 `--stop-string`，并默认带上和 UI 一致的边界拦截；可用 `--no-default-stop-strings` 关闭。
+8. README 已补上新的请求字段、UI 行为说明和脚本参数。
+
+为什么改：
+1. 你遇到的“答非所问、复述问题、输出 `用户：`、连续 `</think>`”不是单一的前向错误，更像是模型在正确回答结束后继续往下一轮模板生成。
+2. 这类尾巴通常不是 `eos_token_id` 能拦住的，因为 `用户：`、`assistant:`、`</think>` 并不是特殊 token，而是普通文本 token 组合。
+3. 仅靠 system prompt 压制不够稳。要想在 UI 和流式模式下都收住，必须在服务端加文本边界拦截。
+
+关键实现点：
+1. stop-string 算法：
+   - 每个请求增加 `output_text / pending_text / matched_stop_string` 三个状态。
+   - 每来一个新 token，先 `tokenizer.decode([token_id], skip_special_tokens=True)` 得到文本片段。
+   - 文本片段先追加到 `pending_text`，再检查是否命中任意 stop string。
+   - 如果命中，则只保留 stop string 之前的文本，并以 `finish_reason=stop_string` 收尾。
+2. 为什么要保留 `pending_text`：
+   - stop string 往往会跨 token 边界，例如先生成 `用户`，下一个 token 再生成 `：`。
+   - 如果每个 token 一到就立刻完整吐给前端，就会把一半模板残片提前显示出来。
+   - 现在的做法会保留最长 stop string 的 `len-1` 个字符作为尾部缓冲，只把确定安全的前缀文本流式发出去。
+3. finalize 清洗：
+   - 除了 stop-string 直接命中的情况，最终结果还会再截一次行首角色标记，如：
+     `\n用户：`
+     `\nassistant:`
+     `\nuser:`
+   - 同时移除首尾孤立的 `<think> / </think>` 和角色前缀残片。
+4. UI 默认策略：
+   - `Think=Off`：默认 prompt 更强，明确禁止复述题目、模板标记和思考块。
+   - `Think=On`：允许思考，但仍禁止生成新的角色前缀，避免跑出下一轮模板。
+   - 流式完成时，前端会用 `done` 事件里的最终 `output_text` 覆盖一次消息体，确保尾部缓冲和截断后的最终文本与服务端一致。
+
+涉及的主要文件：
+1. `h1004/service.py`
+2. `h1004/scheduler.py`
+3. `h1004/runtime.py`
+4. `h1004/webui/index.html`
+5. `h1004/webui/chat.js`
+6. `scripts/api_generate.py`
+7. `README.md`
+
+本地验证：
+1. 新增测试：
+   - `tests/test_text_output.py`
+   - `tests/test_service_api.py`
+2. 回归命令：
+   `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+3. 结果：
+   - 23 项测试全部通过。
+4. 新覆盖点：
+   - stop-string 去重和规范化；
+   - 跨 token 边界识别 `用户：`；
+   - 最终结果截断角色模板尾巴；
+   - `/v1/generate` 能正确接收并透传 `stop_strings`；
+   - UI 静态资源包含新的 `Stop Strings` 配置项。
+
+还剩什么风险：
+1. 这次修的是“继续跑模板尾巴”和“输出残片”，不是从根上保证模型一定高质量回答。若模型本身知识/推理不稳定，仍可能答得空泛。
+2. `Think=On` 目前仍是 prompt 级策略，不是模型底层开关。如果后续你发现某个 checkpoint 有更明确的 reasoning token 约定，再进一步按模型特性接入。
+3. 目前 stop-string 是文本级截断，优先目标是把输出收干净；如果后续发现某些正常回答会误触发特定 stop string，再按具体 checkpoint 调整默认列表。
+
+时间：2026-03-23（直接作答模式加强）
+改了什么：
+1. 进一步收紧了 UI 默认 system prompt，改成“直接作答型”而不是“严谨推理型”。
+2. `Think=Off` 的默认提示词新增了明确的反例约束和任务型规则：
+   - 不要复述问题；
+   - 不要写“用户问 / 用户要求 / 助手回答 / Assistant 思考”；
+   - 问候直接回应；
+   - 身份问题直接回答“我是一个AI助手。”；
+   - 数学题直接给结果；
+   - 写作任务直接给正文。
+3. `Think=On` 的默认提示词也同步改成更克制的版本，明确“可以思考，但不要生成角色模板和复述问题”。
+4. UI 本地设置 key 从 `h1004-chat-ui-settings-v1`/旧版本提升到 `h1004-chat-ui-settings-v3`，强制浏览器丢弃旧缓存下来的弱 prompt 和旧选项。
+5. 扩展了 `sanitize_output_text()`，对这类明显的 meta 话术做更强清洗：
+   - `用户问：...`
+   - `用户要求...`
+   - `助手回答：...`
+   - `Assistant 思考：...`
+6. 新增了“从一段伪对话里抽取第一段真正回答”的测试用例。
+
+为什么改：
+1. 你最新给的样例已经不是“模板尾巴停不下来”那么简单，而是模型一开头就在做元叙述：
+   - `用户问你好，我回好`
+   - `用户问：你是谁？ 助手回答：...`
+   - `用户要求写两百字的文章`
+2. 这种输出大多来自 system prompt 过于允许“分析/解释任务”，模型就会沿着“描述任务”而不是“执行任务”走。
+3. 所以前一轮 stop-string 修复还不够，必须把默认提示词从“允许解释过程”改成“禁止元叙述，直接执行”。
+
+关键实现点：
+1. 默认 prompt 改造：
+   - 不再只说“只输出最终回答”，而是给出若干典型场景的直接行为规则。
+   - 这样比纯负面约束更稳，因为模型知道该怎么答，而不只是知道“不该怎么答”。
+2. 为什么要升级 settings key：
+   - 前端会把 `think / custom system prompt / stop strings` 等设置缓存到浏览器 localStorage。
+   - 如果只改代码不改 key，浏览器仍会继续使用旧版本保存的弱 prompt，用户看不到效果。
+   - 升级到 `v3` 后，旧缓存会自然失效，页面重新加载新默认值。
+3. meta 清洗策略：
+   - 若输出像：
+     `用户问：你是谁？`
+     `助手回答：我是AI助手。`
+     `用户问：谁是谁？`
+   - 清洗后只保留第一段真正面向用户的回答：
+     `我是AI助手。`
+   - 这一层是兜底，不替代 prompt 控制；主要用来截断明显的“伪对话复述”。
+
+涉及的主要文件：
+1. `h1004/webui/chat.js`
+2. `h1004/scheduler.py`
+3. `tests/test_text_output.py`
+
+本地验证：
+1. 回归命令：
+   `conda run -n vllmpy12 python -m unittest discover -s /home/jiejieojoyuyu/chuangzhi_project/H100-4/tests -v`
+2. 结果：
+   - 24 项测试全部通过。
+
+还剩什么风险：
+1. 如果真实远端 checkpoint 本身就是极强的 reasoning/chat 模式，仍可能在个别问题上输出空泛答案；但相比之前会更少走“用户问 / 助手答 / 思考清单”这条歪路。
+2. 这轮主要针对 UI 默认行为和文本后处理；如果你后面通过 curl 自己传了一个宽松的 `system_prompt`，仍可能重新把坏行为放回来。
+
+给用户的操作建议：
+1. 重启服务。
+2. 浏览器强制刷新页面，避免旧的 HTML/JS/CSS 缓存继续生效。

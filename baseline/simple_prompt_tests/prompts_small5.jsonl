@@ -1,0 +1,5 @@
+{"id": 1, "prompt": "请用三句话解释Transformer中自注意力机制的作用。"}
+{"id": 2, "prompt": "什么是大语言模型推理中的Prefill阶段和Decode阶段？请分别说明。"}
+{"id": 3, "prompt": "KV Cache在LLM推理中解决了什么问题？如果不使用KV Cache会有什么后果？"}
+{"id": 4, "prompt": "请解释PagedAttention的核心思想，以及它如何提升显存利用率。"}
+{"id": 5, "prompt": "INT8量化是什么？它如何在保持模型精度的同时减少显存占用？"}

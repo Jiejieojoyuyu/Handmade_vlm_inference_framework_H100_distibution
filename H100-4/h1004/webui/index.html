@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>H100-4 Chat Console</title>
+    <link rel="stylesheet" href="_ui/chat.css" />
+  </head>
+  <body>
+    <div class="backdrop"></div>
+    <div class="app-shell">
+      <aside class="control-panel">
+        <div class="brand-card reveal">
+          <div class="brand-topline">H100-4 Runtime Console</div>
+          <h1>本地对话控制台</h1>
+          <p class="brand-copy">
+            直接连当前 `localhost` 推理服务。当前 UI 为无状态模式，历史消息会显示在界面里，但不会自动回传给模型。
+          </p>
+          <div class="status-row">
+            <span id="service-status" class="status-pill status-pending">Checking</span>
+            <span id="service-capacity" class="status-caption">正在检查服务状态</span>
+          </div>
+        </div>
+
+        <section class="panel-card reveal">
+          <div class="panel-head">
+            <h2>Inference Deck</h2>
+            <button id="clear-chat" class="ghost-button" type="button">清空记录</button>
+          </div>
+          <form id="settings-form" class="settings-grid">
+            <label class="field">
+              <span>服务地址</span>
+              <input id="api-url" type="text" value="http://127.0.0.1:8010/v1/generate" />
+            </label>
+
+            <div class="toggle-row">
+              <label class="toggle-card">
+                <span>流式输出</span>
+                <input id="stream-toggle" type="checkbox" checked />
+              </label>
+              <label class="toggle-card">
+                <span>Think 模式</span>
+                <input id="think-toggle" type="checkbox" />
+              </label>
+              <label class="toggle-card">
+                <span>Chat Template</span>
+                <input id="chat-template-toggle" type="checkbox" checked />
+              </label>
+            </div>
+
+            <label class="field field-half">
+              <span>Max New Tokens</span>
+              <input id="max-new-tokens" type="number" min="1" value="256" />
+            </label>
+
+            <label class="field field-half">
+              <span>Stop Token IDs</span>
+              <input id="stop-token-ids" type="text" placeholder="例如: 151645,151643" />
+            </label>
+
+            <label class="field">
+              <span>Stop Strings</span>
+              <input
+                id="stop-strings"
+                type="text"
+                placeholder="额外停止字符串，逗号或换行分隔；默认会自动带上 用户：/assistant:/think 边界"
+              />
+            </label>
+
+            <label class="field">
+              <span>System Prompt</span>
+              <textarea
+                id="system-prompt"
+                rows="6"
+                placeholder="留空时自动根据 Think 开关使用默认提示词"
+              ></textarea>
+            </label>
+
+            <div class="quick-prompts">
+              <span class="quick-title">示例问题</span>
+              <button class="quick-chip" type="button" data-prompt="请解释一下分页注意力的作用。">分页注意力</button>
+              <button class="quick-chip" type="button" data-prompt="请用三点总结 KV 压缩的收益。">KV 压缩</button>
+              <button class="quick-chip" type="button" data-prompt="请说明 TP 和 EP 在 MoE 推理中的区别。">TP vs EP</button>
+            </div>
+          </form>
+        </section>
+      </aside>
+
+      <main class="chat-panel">
+        <section class="hero-strip reveal">
+          <div>
+            <div class="eyebrow">Interactive Inference</div>
+            <h2>流式对话、参数可见、指标即看</h2>
+          </div>
+          <div class="hero-note">
+            每轮助手回复上方都会展示本次请求的参数快照，完成后会补齐推理指标。
+          </div>
+        </section>
+
+        <section id="transcript" class="transcript reveal">
+          <div class="empty-state">
+            <div class="empty-mark">01</div>
+            <div>
+              <h3>准备就绪</h3>
+              <p>在下方输入问题后，界面会流式展示输出，并把本轮请求参数与返回指标固定在消息卡片顶部。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="composer-shell reveal">
+          <div class="composer-head">
+            <span class="stateless-badge">Stateless Mode</span>
+            <div id="request-hint" class="request-hint">当前历史不会传给模型</div>
+          </div>
+          <form id="composer-form" class="composer-form">
+            <textarea
+              id="prompt-input"
+              rows="5"
+              placeholder="输入你的问题。当前界面用于交互展示，不做上下文管理。"
+            ></textarea>
+            <div class="composer-actions">
+              <div class="action-note">`Ctrl/Cmd + Enter` 发送</div>
+              <div class="button-group">
+                <button id="stop-button" class="ghost-button danger" type="button" disabled>停止</button>
+                <button id="send-button" class="primary-button" type="submit">发送</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <template id="message-template">
+      <article class="message-card">
+        <header class="message-head"></header>
+        <div class="message-body"></div>
+      </article>
+    </template>
+
+    <script src="_ui/chat.js" defer></script>
+  </body>
+</html>

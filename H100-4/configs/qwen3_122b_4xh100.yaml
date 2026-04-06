@@ -1,0 +1,43 @@
+model:
+  # 支持 dense Qwen2/Qwen3，也支持 qwen3_5_moe。
+  # 如果是 qwen3_5_moe，会自动读取 text_config 并按纯文本模式运行。
+  path: /inspire/ssd/project/mianxiangdayuyanmoxing/public/Qwen3.5-122B
+  dtype: bfloat16
+
+distributed:
+  tp_size: 4
+  ep_size: 1
+  backend: nccl
+
+kv_cache:
+  block_size: 16
+  num_blocks: null
+  gpu_memory_utilization: 0.82
+  reserve_workspace_gb: 8.0
+  compression:
+    enable: true
+    max_seq_len: 8192
+    budget: 4096
+    sink_size: 16
+    recent_size: 128
+    decode_check_interval: 32
+
+scheduler:
+  max_batch_size: 8
+  max_batch_prefill_tokens: 4096
+  prefill_chunk_size: 256
+  max_new_tokens_default: 256
+  queue_max_size: 128
+  mixed_prefill_decode: true
+  continuous_batching: true
+  scheduler_sleep_ms: 2
+  request_timeout_sec: 600.0
+
+server:
+  host: 0.0.0.0
+  port: 8010
+  log_level: info
+
+logging:
+  level: INFO
+  json_logs: false

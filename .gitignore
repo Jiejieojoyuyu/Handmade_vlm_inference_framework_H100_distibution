@@ -1,0 +1,8 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.venv-gguf/
+results_*.json
+accuracy_*.json
+ceval_local_*.jsonl
